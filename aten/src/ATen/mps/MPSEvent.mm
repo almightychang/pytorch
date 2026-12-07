@@ -55,6 +55,8 @@ void MPSEvent::recordLocked(bool syncEvent, MPSStream* stream) {
   m_recorded.store(true);
   if (syncEvent) {
     m_stream->synchronize(SyncType::COMMIT);
+  } else {
+    m_stream->markWorkEncoded();
   }
 }
 

@@ -49,6 +49,7 @@ import torch.utils._pytree as pytree
 from torch._subclasses.fake_tensor import FakeTensorMode
 from itertools import product
 from torch.testing._internal.common_utils import (
+    get_cycles_per_ms,
     IS_MACOS,
 )
 
@@ -1379,6 +1380,92 @@ class TestMPS(TestCaseMPS):
         # Double check that the waiter thread reported that it successfully
         # completed waiting on the events.
         self.assertTrue(finished_waiting.is_set())
+
+    @parametrize("stream", ["default", "pool"])
+    @parametrize("commit_before_record", [False, True])
+    def test_stream_commit(self, stream, commit_before_record):
+        s = self._get_stream_by_name(stream)
+        cycles = int(500 * get_cycles_per_ms("mps")) if commit_before_record else 0
+
+        # Allocate on a distinct stream so record_stream(s) attaches an
+        # uncommitted event to s that waitForEvents blocks on until s commits.
+        s_init = torch.mps.Stream()
+        while s_init.stream_id == s.stream_id:
+            s_init = torch.mps.Stream()
+        with torch.mps.stream(s_init):
+            t = torch.zeros(500, device="mps", dtype=torch.float32)
+        s_init.synchronize()
+        # Warm up add kernel so compilation does not happen during the sleep.
+        with torch.mps.stream(s):
+            _ = t + 1
+        s.synchronize()
+        # No-op on a synchronized stream with no uncommitted work.
+        s.commit()
+        torch.mps.empty_cache()
+
+        with torch.mps.stream(s):
+            if commit_before_record:
+                torch.mps._sleep(cycles)
+            tmp = t + 1
+        if commit_before_record:
+            # Commit while t is still retained by the in-flight command buffer,
+            # leaving no uncommitted work before record_stream(s) encodes its
+            # uncommitted signal event.
+            s.commit()
+        t.record_stream(s)
+
+        started_waiting = threading.Event()
+        finished_waiting = threading.Event()
+        ptr = t.data_ptr()
+
+        def waiter():
+            started_waiting.set()
+            torch._C._mps_allocator_waitForEvents([ptr])
+            finished_waiting.set()
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        try:
+            started_waiting.wait()
+            # Uncommitted work/event on s has not been submitted yet.
+            self.assertFalse(finished_waiting.wait(0.25))
+
+            # commit() submits the work so the GPU executes and unblocks the waiter.
+            s.commit()
+            self.assertTrue(finished_waiting.wait(5))
+        finally:
+            s.synchronize()
+            thread.join()
+        self.assertEqual(tmp.cpu(), torch.ones(500, dtype=torch.float32))
+
+    @parametrize("stream", ["default", "pool"])
+    def test_stream_commit_nonblocking_and_redundant(self, stream):
+        s = self._get_stream_by_name(stream)
+        cycles = int(200 * get_cycles_per_ms("mps"))
+
+        # Warm up so kernel compilation does not happen during the timed sleep.
+        with torch.mps.stream(s):
+            x = torch.full((1024,), 3.0, device="mps", dtype=torch.float32) * 2
+        s.synchronize()
+        s.commit()
+
+        # Submit work without waiting for completion. The first query() encodes
+        # a single query signal behind the sleep and clears the pending-query
+        # flag; redundant commit() calls with no new work must then be no-ops
+        # rather than submitting empty command buffers (which would stall past
+        # Metal's 64 in-flight buffer limit until the sleep finishes, making the
+        # second query() return True).
+        with torch.mps.stream(s):
+            torch.mps._sleep(cycles)
+            x = torch.full((1024,), 3.0, device="mps", dtype=torch.float32) * 2
+        s.commit()
+        self.assertFalse(s.query())
+        for _ in range(100):
+            s.commit()
+        self.assertFalse(s.query())
+        s.synchronize()
+        self.assertTrue(s.query())
+        self.assertEqual(x.cpu(), torch.full((1024,), 6.0, dtype=torch.float32))
 
     def test_multithreaded_arange(self):
         # arange used to take the command encoder outside the stream's serial
